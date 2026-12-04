@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VR Ragdoll Sandbox</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #111; font-family: sans-serif; }
+  #ui { position: fixed; top: 10px; left: 10px; color: #fff; z-index: 5; }
+  #ui button { font-size: 16px; padding: 8px 12px; margin: 2px; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+  "cannon-es": "https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js"
+} }
+</script>
+</head>
+<body>
+<div id="ui">
+  <button id="hostBtn">Host Room</button>
+  <button id="joinBtn">Join Room</button>
+  <span id="status">Solo mode</span>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import * as CANNON from 'cannon-es';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- Renderer and scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87a7c9);
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 200);
+const rig = new THREE.Group();          // player rig, moved by thumbstick
+rig.add(camera);
+scene.add(rig);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(5, 10, 3);
+scene.add(sun);
+
+// ---------- Physics world ----------
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
+world.broadphase = new CANNON.SAPBroadphase(world);
+world.allowSleep = true;
+world.defaultContactMaterial.friction = 0.4;
+world.defaultContactMaterial.restitution = 0.2;
+
+// ---------- Floor ----------
+const floorBody = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
+floorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+world.addBody(floorBody);
+const floorMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(60, 60),
+  new THREE.MeshStandardMaterial({ color: 0x556b4f })
+);
+floorMesh.rotation.x = -Math.PI / 2;
+scene.add(floorMesh);
+
+// ---------- Shared bookkeeping ----------
+const MAX_BODIES = 60;
+const things = [];   // every spawned thing: { id, kind, name, bodies:[{body,mesh}] }
+let nextId = 1;
+const noiseEvents = [];   // { pos, loudness, time } used by the creature
+
+function makeNoise(pos, loudness) {
+  noiseEvents.push({ pos: new CANNON.Vec3(pos.x, pos.y, pos.z), loudness, time: performance.now() });
+  if (noiseEvents.length > 40) noiseEvents.shift();
+}
+
+function trimBodies() {
+  while (things.length > MAX_BODIES) removeThing(things[0]);
+}
+
+function removeThing(t) {
+  for (const part of t.bodies) { world.removeBody(part.body); scene.remove(part.mesh); }
+  if (t.constraints) for (const c of t.constraints) world.removeConstraint(c);
+  const i = things.indexOf(t);
+  if (i >= 0) things.splice(i, 1);
+}
+
+// ---------- Ragdoll builder ----------
+// A ragdoll is 11 rigid parts joined by joints: head, torso, pelvis,
+// two upper arms, two forearms, two thighs, two shins.
+// Everything scales from the character's height in metres.
+function buildRagdoll(def, origin) {
+  const s = def.height / 1.75;              // scale factor against an average person
+  const mat = new THREE.MeshStandardMaterial({ color: def.color || 0x888888 });
+  const parts = [];
+  const bodies = {};
+
+  function addPart(name, size, offset, mass) {
+    const shape = new CANNON.Box(new CANNON.Vec3(size[0] * s / 2, size[1] * s / 2, size[2] * s / 2));
+    const body = new CANNON.Body({ mass: mass * s, shape });
+    body.position.set(origin.x + offset[0] * s, origin.y + offset[1] * s, origin.z + offset[2] * s);
+    body.linearDamping = 0.15;
+    body.angularDamping = 0.25;
+    body.allowSleep = true;
+    body.sleepSpeedLimit = 0.15;
+    body.sleepTimeLimit = 1;
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(size[0] * s, size[1] * s, size[2] * s), mat);
+    scene.add(mesh);
+    world.addBody(body);
+    bodies[name] = body;
+    parts.push({ body, mesh, name });
+  }
+
+  // name, size [x,y,z] in metres at average height, offset from origin, mass
+  addPart('head',   [0.20, 0.24, 0.20], [0,     1.62, 0], 4);
+  addPart('torso',  [0.38, 0.50, 0.20], [0,     1.22, 0], 18);
+  addPart('pelvis', [0.34, 0.18, 0.20], [0,     0.90, 0], 12);
+  addPart('armUL',  [0.10, 0.30, 0.10], [-0.26, 1.22, 0], 2.5);
+  addPart('armUR',  [0.10, 0.30, 0.10], [ 0.26, 1.22, 0], 2.5);
+  addPart('armLL',  [0.09, 0.30, 0.09], [-0.26, 0.92, 0], 1.5);
+  addPart('armLR',  [0.09, 0.30, 0.09], [ 0.26, 0.92, 0], 1.5);
+  addPart('thighL', [0.14, 0.40, 0.14], [-0.10, 0.62, 0], 7);
+  addPart('thighR', [0.14, 0.40, 0.14], [ 0.10, 0.62, 0], 7);
+  addPart('shinL',  [0.11, 0.40, 0.11], [-0.10, 0.22, 0], 4);
+  addPart('shinR',  [0.11, 0.40, 0.11], [ 0.10, 0.22, 0], 4);
+
+  // Joints: pivot points are given in each body's local space.
+  function joint(a, b, pa, pb) {
+    const c = new CANNON.PointToPointConstraint(
+      bodies[a], new CANNON.Vec3(pa[0] * s, pa[1] * s, pa[2] * s),
+      bodies[b], new CANNON.Vec3(pb[0] * s, pb[1] * s, pb[2] * s)
+    );
+    world.addConstraint(c);
+    return c;
+  }
+  const constraints = [
+    joint('head',   'torso',  [0, -0.12, 0],    [0,  0.25, 0]),
+    joint('torso',  'pelvis', [0, -0.25, 0],    [0,  0.09, 0]),
+    joint('torso',  'armUL',  [-0.19, 0.2, 0],  [0,  0.15, 0]),
+    joint('torso',  'armUR',  [ 0.19, 0.2, 0],  [0,  0.15, 0]),
+    joint('armUL',  'armLL',  [0, -0.15, 0],    [0,  0.15, 0]),
+    joint('armUR',  'armLR',  [0, -0.15, 0],    [0,  0.15, 0]),
+    joint('pelvis', 'thighL', [-0.10, -0.09, 0],[0,  0.20, 0]),
+    joint('pelvis', 'thighR', [ 0.10, -0.09, 0],[0,  0.20, 0]),
+    joint('thighL', 'shinL',  [0, -0.20, 0],    [0,  0.20, 0]),
+    joint('thighR', 'shinR',  [0, -0.20, 0],    [0,  0.20, 0])
+  ];
+
+  // Loud impacts become noise events the creature can hear.
+  for (const p of parts) {
+    p.body.addEventListener('collide', (e) => {
+      const v = Math.abs(e.contact.getImpactVelocityAlongNormal());
+      if (v > 4) makeNoise(p.body.position, v);
+    });
+  }
+
+  const thing = { id: nextId++, kind: 'ragdoll', name: def.name, bodies: parts, constraints, def };
+  things.push(thing);
+  trimBodies();
+  return thing;
+}
+// ---------- Roster (name, show, height in metres) ----------
+// Add a line here to add a character. Colours are picked automatically.
+const ROSTER_RAW = [
+  ['Homer Simpson','The Simpsons',1.78], ['Marge Simpson','The Simpsons',1.90],
+  ['Bart Simpson','The Simpsons',1.30], ['Lisa Simpson','The Simpsons',1.15],
+  ['Rick Sanchez','Rick and Morty',1.75], ['Morty Smith','Rick and Morty',1.45],
+  ['Peter Griffin','Family Guy',1.75], ['Stewie Griffin','Family Guy',0.75],
+  ['SpongeBob','SpongeBob SquarePants',1.20], ['Patrick Star','SpongeBob SquarePants',1.10],
+  ['Sheldon Cooper','The Big Bang Theory',1.83], ['Penny','The Big Bang Theory',1.65],
+  ['Michael Scott','The Office',1.78], ['Dwight Schrute','The Office',1.80],
+  ['Jim Halpert','The Office',1.93], ['Ron Swanson','Parks and Recreation',1.90],
+  ['Walter White','Breaking Bad',1.80], ['Jesse Pinkman','Breaking Bad',1.75],
+  ['Eleven','Stranger Things',1.55], ['Steve Harrington','Stranger Things',1.80],
+  ['Tyrion Lannister','Game of Thrones',1.35], ['Jon Snow','Game of Thrones',1.73],
+  ['Brienne of Tarth','Game of Thrones',1.91], ['The Mountain','Game of Thrones',2.10],
+  ['Geralt of Rivia','The Witcher',1.87], ['Mandalorian','The Mandalorian',1.85],
+  ['Grogu','The Mandalorian',0.45], ['Spock','Star Trek',1.85],
+  ['Wednesday Addams','Wednesday',1.60], ['Gandalf-style wizard','Generic fantasy',1.85]
+];
+const ROSTER = ROSTER_RAW.map((r, i) => ({
+  name: r[0], show: r[1], height: r[2],
+  color: new THREE.Color().setHSL((i * 0.137) % 1, 0.6, 0.5).getHex()
+}));
+let selectedChar = 0;
+
+// ---------- Props ----------
+const PROP_TYPES = {
+  crate:   { shape: () => new CANNON.Box(new CANNON.Vec3(0.25,0.25,0.25)), geo: () => new THREE.BoxGeometry(0.5,0.5,0.5), mass: 8,  color: 0x9c6b3a },
+  ball:    { shape: () => new CANNON.Sphere(0.2),  geo: () => new THREE.SphereGeometry(0.2,16,12), mass: 1, color: 0xdd3333, bounce: 0.9 },
+  bowling: { shape: () => new CANNON.Sphere(0.11), geo: () => new THREE.SphereGeometry(0.11,16,12), mass: 7, color: 0x222244 },
+  anvil:   { shape: () => new CANNON.Box(new CANNON.Vec3(0.2,0.12,0.12)), geo: () => new THREE.BoxGeometry(0.4,0.24,0.24), mass: 60, color: 0x333333 },
+  barrel:  { shape: () => new CANNON.Cylinder(0.25,0.25,0.7,12), geo: () => new THREE.CylinderGeometry(0.25,0.25,0.7,12), mass: 15, color: 0x3366aa },
+  cone:    { shape: () => new CANNON.Cylinder(0.05,0.18,0.5,10), geo: () => new THREE.ConeGeometry(0.18,0.5,12), mass: 1.5, color: 0xff7722 },
+  piano:   { shape: () => new CANNON.Box(new CANNON.Vec3(0.7,0.45,0.3)), geo: () => new THREE.BoxGeometry(1.4,0.9,0.6), mass: 150, color: 0x111111 }
+};
+const PROP_NAMES = Object.keys(PROP_TYPES);
+
+function spawnProp(type, pos, vel) {
+  const d = PROP_TYPES[type];
+  const body = new CANNON.Body({ mass: d.mass, shape: d.shape() });
+  body.position.set(pos.x, pos.y, pos.z);
+  if (vel) body.velocity.set(vel.x, vel.y, vel.z);
+  body.allowSleep = true;
+  const mesh = new THREE.Mesh(d.geo(), new THREE.MeshStandardMaterial({ color: d.color }));
+  scene.add(mesh);
+  world.addBody(body);
+  body.addEventListener('collide', (e) => {
+    const v = Math.abs(e.contact.getImpactVelocityAlongNormal());
+    if (v > 4) makeNoise(body.position, v * (d.mass > 20 ? 2 : 1));
+  });
+  const thing = { id: nextId++, kind: 'prop', name: type, bodies: [{ body, mesh }] };
+  things.push(thing);
+  trimBodies();
+  return thing;
+}
+
+// ---------- The creature: blind, hunts by sound, seen as LiDAR dots ----------
+const DOT_COUNT = 6000;
+const creature = { active: false, body: null, parts: [], target: null, speed: 0, cloud: null };
+
+function spawnCreature(pos) {
+  if (creature.active) return;
+  const s = 2.7 / 1.75;
+  const body = new CANNON.Body({ mass: 120, shape: new CANNON.Box(new CANNON.Vec3(0.3*s, 0.9*s, 0.25*s)) });
+  body.position.set(pos.x, 1.6, pos.z);
+  body.fixedRotation = true;
+  body.updateMassProperties();
+  world.addBody(body);
+  creature.body = body;
+  creature.active = true;
+
+  // The dot cloud: a fixed pool of points that get re-placed on whatever
+  // surface a sensing pulse hits (floor, ragdolls, props, the creature itself).
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(DOT_COUNT * 3), 3));
+  geo.setAttribute('age', new THREE.BufferAttribute(new Float32Array(DOT_COUNT).fill(99), 1));
+  const mat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false,
+    uniforms: { uTime: { value: 0 } },
+    vertexShader: `attribute float age; varying float vA;
+      void main(){ vA = clamp(1.0 - age / 2.0, 0.0, 1.0);
+      vec4 mv = modelViewMatrix * vec4(position,1.0);
+      gl_PointSize = (vA > 0.0 ? 3.0 : 0.0) * (4.0 / -mv.z) + 1.0;
+      gl_Position = projectionMatrix * mv; }`,
+    fragmentShader: `varying float vA;
+      void main(){ if (vA <= 0.0) discard; gl_FragColor = vec4(vec3(1.0), vA); }`
+  });
+  creature.cloud = new THREE.Points(geo, mat);
+  creature.cloud.frustumCulled = false;
+  scene.add(creature.cloud);
+  creature.nextDot = 0;
+}
+
+function removeCreature() {
+  if (!creature.active) return;
+  world.removeBody(creature.body);
+  scene.remove(creature.cloud);
+  creature.active = false;
+}
+
+// Place one dot at a world position.
+function addDot(x, y, z) {
+  const g = creature.cloud.geometry;
+  const i = creature.nextDot++ % DOT_COUNT;
+  g.attributes.position.setXYZ(i, x, y, z);
+  g.attributes.age.setX(i, 0);
+}
+
+// A sensing pulse: a ring of rays spreads from a point and dots appear
+// wherever the rays hit the floor, bodies or the creature's own shell.
+const ray = new CANNON.Ray();
+const rayResult = new CANNON.RaycastResult();
+function pulse(origin, strength) {
+  const rays = 120;
+  for (let i = 0; i < rays; i++) {
+    const a = (i / rays) * Math.PI * 2;
+    const pitch = -0.6 + Math.random() * 0.9;
+    const dir = new CANNON.Vec3(Math.cos(a) * Math.cos(pitch), Math.sin(pitch), Math.sin(a) * Math.cos(pitch));
+    rayResult.reset();
+    ray.from.copy(origin);
+    ray.to.set(origin.x + dir.x * strength * 6, origin.y + dir.y * strength * 6, origin.z + dir.z * strength * 6);
+    ray.intersectWorld(world, { mode: CANNON.Ray.CLOSEST, result: rayResult, skipBackfaces: true });
+    if (rayResult.hasHit) addDot(rayResult.hitPointWorld.x, rayResult.hitPointWorld.y, rayResult.hitPointWorld.z);
+  }
+}
+
+let lastPulse = 0;
+function updateCreature(dt, now) {
+  if (!creature.active) return;
+  // Ageing makes dots fade out after about two seconds.
+  const ages = creature.cloud.geometry.attributes.age;
+  for (let i = 0; i < DOT_COUNT; i++) ages.setX(i, ages.getX(i) + dt);
+  ages.needsUpdate = true;
+  creature.cloud.geometry.attributes.position.needsUpdate = true;
+
+  // Pick the loudest noise from the last 4 seconds.
+  let best = null, bestScore = 0;
+  for (const n of noiseEvents) {
+    const age = (now - n.time) / 1000;
+    if (age > 4) continue;
+    const score = n.loudness / (1 + age);
+    if (score > bestScore) { bestScore = score; best = n; }
+  }
+  if (best) creature.target = best.pos;
+
+  const b = creature.body;
+  if (creature.target) {
+    const dx = creature.target.x - b.position.x, dz = creature.target.z - b.position.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > 1.2) { b.velocity.x = dx / dist * 6; b.velocity.z = dz / dist * 6; }
+    else { b.velocity.x = 0; b.velocity.z = 0; creature.target = null; }
+  }
+  // Pulse faster while hunting, slowly while idle.
+  const interval = creature.target ? 120 : 600;
+  if (now - lastPulse > interval) { lastPulse = now; pulse(b.position, 2.5); }
+}
+
+// ---------- Floating spawn menu (canvas texture on a panel) ----------
+const menu = { mesh: null, canvas: document.createElement('canvas'), open: false, mode: 'Props', page: 0, buttons: [] };
+menu.canvas.width = 512; menu.canvas.height = 512;
+menu.tex = new THREE.CanvasTexture(menu.canvas);
+menu.mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.6), new THREE.MeshBasicMaterial({ map: menu.tex, transparent: true }));
+menu.mesh.visible = false;
+scene.add(menu.mesh);
+
+function drawMenu() {
+  const c = menu.canvas.getContext('2d');
+  c.clearRect(0, 0, 512, 512);
+  c.fillStyle = 'rgba(20,20,30,0.92)'; c.fillRect(0, 0, 512, 512);
+  c.fillStyle = '#fff'; c.font = '28px sans-serif';
+  menu.buttons = [];
+  const modes = ['Props', 'Characters'];
+  modes.forEach((m, i) => {
+    c.fillStyle = menu.mode === m ? '#3a7' : '#335';
+    c.fillRect(10 + i * 250, 10, 240, 50);
+    c.fillStyle = '#fff'; c.fillText(m, 30 + i * 250, 46);
+    menu.buttons.push({ x: 10 + i * 250, y: 10, w: 240, h: 50, action: () => { menu.mode = m; menu.page = 0; drawMenu(); } });
+  });
+  const items = menu.mode === 'Props' ? PROP_NAMES : ROSTER.map(r => r.name);
+  const perPage = 8;
+  items.slice(menu.page * perPage, menu.page * perPage + perPage).forEach((name, i) => {
+    const idx = menu.page * perPage + i;
+    c.fillStyle = '#446'; c.fillRect(10, 70 + i * 48, 492, 42);
+    c.fillStyle = '#fff'; c.font = '24px sans-serif'; c.fillText(name, 22, 100 + i * 48);
+    menu.buttons.push({ x: 10, y: 70 + i * 48, w: 492, h: 42, action: () => {
+      if (menu.mode === 'Props') gunProp = name; else selectedChar = idx;
+      gunMode = menu.mode; drawMenu();
+    } });
+  });
+  c.fillStyle = '#335'; c.fillRect(10, 460, 150, 42); c.fillRect(352, 460, 150, 42);
+  c.fillStyle = '#fff'; c.fillText('Prev', 50, 490); c.fillText('Next', 392, 490);
+  menu.buttons.push({ x: 10, y: 460, w: 150, h: 42, action: () => { menu.page = Math.max(0, menu.page - 1); drawMenu(); } });
+  menu.buttons.push({ x: 352, y: 460, w: 150, h: 42, action: () => { menu.page++; drawMenu(); } });
+  menu.tex.needsUpdate = true;
+}
+let gunMode = 'Props', gunProp = 'crate';
+drawMenu();
+// ---------- VR controllers, grabbing and the spawn gun ----------
+const controllers = [];
+const grabbed = [null, null];   // per hand: { body, constraint }
+const gunVec = new THREE.Vector3(), gunDir = new THREE.Vector3();
+
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  const model = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.04, 0.16), new THREE.MeshStandardMaterial({ color: i ? 0xff5555 : 0x5555ff }));
+  c.add(model);
+  rig.add(c);
+  controllers.push(c);
+  c.userData.hand = i;
+  c.addEventListener('squeezestart', () => tryGrab(i));
+  c.addEventListener('squeezeend', () => release(i));
+  c.addEventListener('selectstart', () => onTrigger(i));
+}
+
+function tryGrab(hand) {
+  const c = controllers[hand];
+  c.getWorldPosition(gunVec);
+  let best = null, bestD = 0.35;
+  for (const t of things) for (const p of t.bodies) {
+    const d = gunVec.distanceTo(p.mesh.position);
+    if (d < bestD) { bestD = d; best = p.body; }
+  }
+  if (!best) return;
+  // A kinematic anchor body follows the hand; a spring-like constraint holds the part to it.
+  const anchor = new CANNON.Body({ mass: 0, type: CANNON.Body.KINEMATIC });
+  anchor.position.set(gunVec.x, gunVec.y, gunVec.z);
+  world.addBody(anchor);
+  const con = new CANNON.PointToPointConstraint(anchor, new CANNON.Vec3(), best, best.pointToLocalFrame(new CANNON.Vec3(gunVec.x, gunVec.y, gunVec.z)));
+  world.addConstraint(con);
+  grabbed[hand] = { body: best, anchor, con };
+  netSend({ t: 'grab', hand, bodyId: bodyKey(best) });
+}
+
+function release(hand) {
+  const g = grabbed[hand];
+  if (!g) return;
+  world.removeConstraint(g.con);
+  world.removeBody(g.anchor);
+  grabbed[hand] = null;
+}
+
+function onTrigger(hand) {
+  // If the menu is open, the trigger picks a menu button; otherwise it fires the gun.
+  if (menu.open) { pickMenu(hand); return; }
+  const c = controllers[hand];
+  c.getWorldPosition(gunVec);
+  gunDir.set(0, 0, -1).applyQuaternion(c.getWorldQuaternion(new THREE.Quaternion()));
+  const pos = { x: gunVec.x + gunDir.x * 0.3, y: gunVec.y + gunDir.y * 0.3, z: gunVec.z + gunDir.z * 0.3 };
+  const vel = { x: gunDir.x * 12, y: gunDir.y * 12, z: gunDir.z * 12 };
+  requestSpawn(gunMode, gunMode === 'Props' ? gunProp : selectedChar, pos, vel);
+}
+
+function requestSpawn(mode, what, pos, vel) {
+  // In multiplayer, guests ask the host to spawn; the host spawns and tells everyone.
+  if (net.role === 'guest') { netSend({ t: 'spawn', mode, what, pos, vel }); return; }
+  doSpawn(mode, what, pos, vel);
+  netSend({ t: 'spawned', mode, what, pos, vel });
+}
+
+function doSpawn(mode, what, pos, vel) {
+  if (mode === 'Props') { spawnProp(what, pos, vel); return; }
+  const th = buildRagdoll(ROSTER[what], pos);
+  if (vel) for (const p of th.bodies) p.body.velocity.set(vel.x, vel.y, vel.z);
+}
+
+// ---------- Menu opening and picking ----------
+const raycaster = new THREE.Raycaster();
+function toggleMenu() {
+  menu.open = !menu.open;
+  menu.mesh.visible = menu.open;
+  if (menu.open) {
+    const camPos = new THREE.Vector3(), camDir = new THREE.Vector3();
+    camera.getWorldPosition(camPos);
+    camera.getWorldDirection(camDir);
+    camDir.y = 0; camDir.normalize();
+    menu.mesh.position.copy(camPos).addScaledVector(camDir, 0.6);
+    menu.mesh.lookAt(camPos);
+  }
+}
+function pickMenu(hand) {
+  const c = controllers[hand];
+  const m = new THREE.Matrix4().extractRotation(c.matrixWorld);
+  raycaster.ray.origin.setFromMatrixPosition(c.matrixWorld);
+  raycaster.ray.direction.set(0, 0, -1).applyMatrix4(m);
+  const hit = raycaster.intersectObject(menu.mesh)[0];
+  if (!hit) return;
+  const px = hit.uv.x * 512, py = (1 - hit.uv.y) * 512;
+  for (const b of menu.buttons) {
+    if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) { b.action(); break; }
+  }
+}
+
+// ---------- Admin panel (code checked by the host) ----------
+const ADMIN_CODE = '6853987';
+const admin = { unlocked: false, typed: '', fails: 0, lockedUntil: 0, open: false };
+// Hold both grips for two seconds to open the number pad. The pad reuses the menu
+// canvas: digits 0-9, Clear and Enter, then an admin tool list once unlocked.
+let bothGripSince = 0;
+
+function checkAdminCode(code) {
+  // Solo and host check locally; guests send the code to the host to verify.
+  if (net.role === 'guest') { netSend({ t: 'adminTry', code }); return; }
+  const ok = code === ADMIN_CODE;
+  adminResult(ok);
+}
+function adminResult(ok) {
+  if (ok) { admin.unlocked = true; admin.fails = 0; }
+  else { admin.fails++; if (admin.fails >= 3) { admin.lockedUntil = performance.now() + 60000; admin.fails = 0; } }
+  drawAdmin();
+}
+function drawAdmin() {
+  const c = menu.canvas.getContext('2d');
+  c.fillStyle = 'rgba(30,10,10,0.95)'; c.fillRect(0, 0, 512, 512);
+  c.fillStyle = '#fff'; c.font = '28px sans-serif';
+  menu.buttons = [];
+  if (!admin.unlocked) {
+    const locked = performance.now() < admin.lockedUntil;
+    c.fillText(locked ? 'Locked for 60 seconds' : 'Admin code: ' + '*'.repeat(admin.typed.length), 20, 50);
+    const keys = ['1','2','3','4','5','6','7','8','9','Clear','0','Enter'];
+    keys.forEach((k, i) => {
+      const x = 40 + (i % 3) * 150, y = 90 + Math.floor(i / 3) * 90;
+      c.fillStyle = '#533'; c.fillRect(x, y, 140, 80);
+      c.fillStyle = '#fff'; c.fillText(k, x + 30, y + 50);
+      menu.buttons.push({ x, y, w: 140, h: 80, action: () => {
+        if (locked) return;
+        if (k === 'Clear') admin.typed = '';
+        else if (k === 'Enter') { checkAdminCode(admin.typed); admin.typed = ''; }
+        else if (admin.typed.length < 12) admin.typed += k;
+        drawAdmin();
+      } });
+    });
+  } else {
+    c.fillText('ADMIN TOOLS', 20, 50);
+    const tools = [
+      ['Spawn creature', () => adminDo('creature')], ['Remove creature', () => adminDo('removeCreature')],
+      ['Clear all', () => adminDo('clear')], ['Moon gravity', () => adminDo('gravity', 1.6)],
+      ['Normal gravity', () => adminDo('gravity', 9.82)], ['Heavy gravity', () => adminDo('gravity', 25)]
+    ];
+    tools.forEach((t, i) => {
+      const y = 80 + i * 62;
+      c.fillStyle = '#633'; c.fillRect(20, y, 472, 54);
+      c.fillStyle = '#fff'; c.font = '24px sans-serif'; c.fillText(t[0], 40, y + 36);
+      menu.buttons.push({ x: 20, y, w: 472, h: 54, action: t[1] });
+    });
+  }
+  menu.tex.needsUpdate = true;
+}
+function adminDo(cmd, val) {
+  if (net.role === 'guest') { netSend({ t: 'adminCmd', cmd, val }); return; }
+  applyAdmin(cmd, val);
+  netSend({ t: 'adminApplied', cmd, val });
+}
+function applyAdmin(cmd, val) {
+  if (cmd === 'creature') { camera.getWorldPosition(gunVec); spawnCreature({ x: gunVec.x + 3, z: gunVec.z }); }
+  else if (cmd === 'removeCreature') removeCreature();
+  else if (cmd === 'clear') { while (things.length) removeThing(things[0]); }
+  else if (cmd === 'gravity') world.gravity.set(0, -val, 0);
+}
+
+// ---------- Multiplayer (PeerJS, host-authoritative) ----------
+const net = { role: 'solo', peer: null, conns: [], hostConn: null, lastSend: 0, remote: new Map() };
+
+function bodyKey(body) {
+  for (const t of things) { const i = t.bodies.findIndex(p => p.body === body); if (i >= 0) return t.id + ':' + i; }
+  return null;
+}
+function netSend(msg) {
+  const data = JSON.stringify(msg);
+  if (net.role === 'host') net.conns.forEach(c => c.open && c.send(data));
+  else if (net.role === 'guest' && net.hostConn && net.hostConn.open) net.hostConn.send(data);
+}
+
+// Quantise a number into 16 bits over a range. Keeps each body at about 14 bytes of meaning.
+const q = (v, lo, hi) => Math.round((v - lo) / (hi - lo) * 65535);
+const uq = (n, lo, hi) => n / 65535 * (hi - lo) + lo;
+
+// Host sends moving bodies 20 times a second. Sleeping bodies are skipped.
+function sendSnapshot(now) {
+  if (net.role !== 'host' || now - net.lastSend < 50) return;
+  net.lastSend = now;
+  const out = [];
+  for (const t of things) t.bodies.forEach((p, i) => {
+    if (p.body.sleepState === CANNON.Body.SLEEPING) return;
+    const b = p.body, r = b.quaternion;
+    out.push([t.id, i, q(b.position.x, -40, 40), q(b.position.y, -5, 20), q(b.position.z, -40, 40),
+      q(r.x, -1, 1), q(r.y, -1, 1), q(r.z, -1, 1), q(r.w, -1, 1)]);
+  });
+  const head = new THREE.Vector3(); camera.getWorldPosition(head);
+  netSend({ t: 'snap', bodies: out, host: [head.x, head.y, head.z] });
+}
+
+// Guests keep two recent snapshots per body and draw about 100 ms in the past,
+// blending between them, so motion looks smooth even if packets arrive unevenly.
+function applySnapshot(msg, now) {
+  for (const a of msg.bodies) {
+    const key = a[0] + ':' + a[1];
+    let e = net.remote.get(key);
+    if (!e) { e = { prev: null, next: null }; net.remote.set(key, e); }
+    e.prev = e.next;
+    e.next = { time: now, p: [uq(a[2], -40, 40), uq(a[3], -5, 20), uq(a[4], -40, 40)], r: [uq(a[5], -1, 1), uq(a[6], -1, 1), uq(a[7], -1, 1), uq(a[8], -1, 1)] };
+  }
+}
+const tmpQa = new THREE.Quaternion(), tmpQb = new THREE.Quaternion();
+function interpolateGuest(now) {
+  const renderTime = now - 100;
+  for (const t of things) t.bodies.forEach((p, i) => {
+    const e = net.remote.get(t.id + ':' + i);
+    if (!e || !e.next) return;
+    const a = e.prev || e.next, b = e.next;
+    const span = Math.max(1, b.time - a.time);
+    const k = Math.min(1, Math.max(0, (renderTime - a.time) / span));
+    p.mesh.position.set(a.p[0] + (b.p[0] - a.p[0]) * k, a.p[1] + (b.p[1] - a.p[1]) * k, a.p[2] + (b.p[2] - a.p[2]) * k);
+    tmpQa.set(a.r[0], a.r[1], a.r[2], a.r[3]); tmpQb.set(b.r[0], b.r[1], b.r[2], b.r[3]);
+    p.mesh.quaternion.copy(tmpQa.slerp(tmpQb, k));
+  });
+}
+
+function onNetMessage(raw, fromConn) {
+  const m = JSON.parse(raw), now = performance.now();
+  if (m.t === 'snap' && net.role === 'guest') applySnapshot(m, now);
+  else if (m.t === 'spawn' && net.role === 'host') { doSpawn(m.mode, m.what, m.pos, m.vel); netSend({ t: 'spawned', mode: m.mode, what: m.what, pos: m.pos, vel: m.vel }); }
+  else if (m.t === 'spawned' && net.role === 'guest') doSpawn(m.mode, m.what, m.pos, m.vel);
+  else if (m.t === 'adminTry' && net.role === 'host') fromConn.send(JSON.stringify({ t: 'adminOk', ok: m.code === ADMIN_CODE }));
+  else if (m.t === 'adminOk' && net.role === 'guest') adminResult(m.ok);
+  else if (m.t === 'adminCmd' && net.role === 'host') { applyAdmin(m.cmd, m.val); netSend({ t: 'adminApplied', cmd: m.cmd, val: m.val }); }
+  else if (m.t === 'adminApplied' && net.role === 'guest') applyAdmin(m.cmd, m.val);
+}
+
+function setStatus(s) { document.getElementById('status').textContent = s; }
+
+document.getElementById('hostBtn').onclick = () => {
+  const code = Math.random().toString(36).slice(2, 6).toUpperCase();
+  net.peer = new Peer('ragdoll-' + code);
+  net.role = 'host';
+  net.peer.on('open', () => setStatus('Hosting. Room code: ' + code));
+  net.peer.on('connection', (conn) => {
+    if (net.conns.length >= 3) { conn.close(); return; }
+    net.conns.push(conn);
+    conn.on('data', (d) => onNetMessage(d, conn));
+    conn.on('close', () => { net.conns = net.conns.filter(c => c !== conn); });
+    setStatus('Hosting (' + (net.conns.length + 1) + ' players)');
+  });
+};
+document.getElementById('joinBtn').onclick = () => {
+  const code = (prompt('Room code?') || '').toUpperCase();
+  if (!code) return;
+  net.peer = new Peer();
+  net.role = 'guest';
+  net.peer.on('open', () => {
+    net.hostConn = net.peer.connect('ragdoll-' + code);
+    net.hostConn.on('open', () => setStatus('Joined room ' + code));
+    net.hostConn.on('data', (d) => onNetMessage(d, net.hostConn));
+  });
+};
+
+// ---------- Buttons, thumbsticks and the main loop ----------
+let prevButtons = {};
+function handleInput(dt, now) {
+  const session = renderer.xr.getSession();
+  if (!session) return;
+  let leftGrip = false, rightGrip = false;
+  for (const src of session.inputSources) {
+    const gp = src.gamepad; if (!gp) continue;
+    const left = src.handedness === 'left';
+    const ax = gp.axes.length >= 4 ? [gp.axes[2], gp.axes[3]] : [0, 0];
+    if (left) {   // walk
+      camera.getWorldDirection(gunDir); gunDir.y = 0; gunDir.normalize();
+      rig.position.addScaledVector(gunDir, -ax[1] * 2 * dt);
+      rig.position.x += gunDir.z * -ax[0] * 2 * dt * -1;
+      rig.position.z += -gunDir.x * -ax[0] * 2 * dt * -1;
+    } else rig.rotation.y -= ax[0] * 1.5 * dt;   // turn
+    const key = src.handedness;
+    const was = prevButtons[key] || [];
+    const pressed = (i) => gp.buttons[i] && gp.buttons[i].pressed && !was[i];
+    if (left) {
+      if (pressed(4)) doSpawnKey('x');
+      if (pressed(5)) { if (creature.active) removeCreature(); else if (admin.unlocked) applyAdmin('creature'); }
+      if (pressed(3)) toggleMenu();   // thumbstick click opens the menu
+      leftGrip = gp.buttons[1] && gp.buttons[1].pressed;
+    } else {
+      if (pressed(4)) doSpawnKey('a');
+      if (pressed(5)) selectedChar = (selectedChar + 1) % ROSTER.length;   // B cycles character
+      rightGrip = gp.buttons[1] && gp.buttons[1].pressed;
+    }
+    prevButtons[key] = gp.buttons.map(b => b.pressed);
+  }
+  // Both grips held for two seconds opens the admin pad.
+  if (leftGrip && rightGrip) {
+    if (!bothGripSince) bothGripSince = now;
+    if (now - bothGripSince > 2000 && !admin.open) { admin.open = true; menu.open = false; toggleMenu(); drawAdmin(); }
+  } else bothGripSince = 0;
+}
+function doSpawnKey(k) {
+  camera.getWorldPosition(gunVec); camera.getWorldDirection(gunDir);
+  const pos = { x: gunVec.x + gunDir.x * 1.5, y: gunVec.y, z: gunVec.z + gunDir.z * 1.5 };
+  if (k === 'a') requestSpawn('Characters', selectedChar, pos, null);
+  else requestSpawn('Props', PROP_NAMES[Math.floor(Math.random() * PROP_NAMES.length)], pos, null);
+}
+
+// Keep each hand's grab anchor glued to the controller.
+function updateGrabs() {
+  for (let h = 0; h < 2; h++) {
+    const g = grabbed[h]; if (!g) continue;
+    controllers[h].getWorldPosition(gunVec);
+    g.anchor.position.set(gunVec.x, gunVec.y, gunVec.z);
+  }
+}
+
+let lastT = performance.now();
+renderer.setAnimationLoop(() => {
+  const now = performance.now();
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+
+  handleInput(dt, now);
+  updateGrabs();
+
+  if (net.role !== 'guest') {          // solo and host run the real physics
+    world.step(1 / 60, dt, 3);
+    for (const t of things) for (const p of t.bodies) { p.mesh.position.copy(p.body.position); p.mesh.quaternion.copy(p.body.quaternion); }
+    updateCreature(dt, now);
+    sendSnapshot(now);
+  } else {                              // guests only draw what the host sends
+    interpolateGuest(now);
+  }
+  renderer.render(scene, camera);
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+<script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+</body>
+</html>
